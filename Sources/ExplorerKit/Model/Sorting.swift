@@ -181,11 +181,11 @@ public enum Sorter {
         if d > now.addingTimeInterval(60) { return ("future", "Future", -1) }
         // Relative to `now` (not the wall clock) so grouping is deterministic.
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: now)).day ?? 0
+        if days < 0 { return ("future", "Future", -1) }
         if days == 0 { return ("today", "Today", 0) }
         if days == 1 { return ("yesterday", "Yesterday", 1) }
         if days <= 7 { return ("7", "Previous 7 Days", 2) }
-        let monthAgo = cal.date(byAdding: .month, value: -1, to: cal.startOfDay(for: now)) ?? now
-        if d >= monthAgo { return ("30", "Previous 30 Days", 3) }
+        if days <= 30 { return ("30", "Previous 30 Days", 3) }
         let comps = cal.dateComponents([.year, .month], from: d)
         let nowYear = cal.component(.year, from: now)
         if comps.year == nowYear, let m = comps.month {

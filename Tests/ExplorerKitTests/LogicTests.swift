@@ -43,6 +43,22 @@ final class SortingTests: XCTestCase {
         XCTAssertTrue(g.contains { $0.title == "2020" })
     }
 
+    func testPreviousThirtyDaysUsesCalendarDays() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let formatter = ISO8601DateFormatter()
+        let cases = [
+            ("2026-03-01T12:00:00Z", "2026-01-31T12:00:00Z", "30"),
+            ("2026-03-31T12:00:00Z", "2026-02-28T12:00:00Z", "m2"),
+            ("2026-03-31T23:59:45Z", "2026-04-01T00:00:00Z", "future"),
+        ]
+        for (now, modified, expectedGroup) in cases {
+            let groups = Sorter.group([item("example", mod: formatter.date(from: modified))],
+                                      by: .dateModified, now: formatter.date(from: now)!, calendar: calendar)
+            XCTAssertEqual(groups.map(\.id), [expectedGroup], "Modified \(modified) relative to \(now)")
+        }
+    }
+
     /// Regression: grouping used to pull every folder into one "Folders" group at the end. Folders now
     /// land in their own date bucket and keep the folders-first order inside it.
     func testFoldersJoinTheirDateGroup() {
