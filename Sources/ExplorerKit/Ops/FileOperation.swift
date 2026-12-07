@@ -248,22 +248,29 @@ public final class FileOperation: ObservableObject, Identifiable {
         guard let dest = destination else { return }
         for (i, src) in sources.enumerated() {
             try checkpoint()
-            let srcStd = src.standardizedFileURL.resolvingSymlinksInPath()
-            let destStd = dest.standardizedFileURL.resolvingSymlinksInPath()
-            if destStd.path == srcStd.path || destStd.path.hasPrefix(srcStd.path + "/") {
+            let sourceIsDirectory = isDir(src)
+            if sourceIsDirectory,
+               dest.resolvingSymlinksInPath().selfAndAncestors.contains(where: { Self.sameDirectory(src, $0) }) {
                 if !reportError(OpError.intoItself(src), src) { throw OpError.cancelled }
                 continue
             }
             var target = dest.appendingPathComponent(src.lastPathComponent)
             publish { $0.currentName = src.lastPathComponent }
-            if src.deletingLastPathComponent().standardizedFileURL.path == dest.standardizedFileURL.path {
+            if Self.sameDirectory(src.deletingLastPathComponent(), dest) {
                 if move { continue }  // moving onto itself is a no-op
-                target = FileNaming.uniqueURL(in: dest, name: src.lastPathComponent, isDirectory: isDir(src))
+                target = FileNaming.uniqueURL(in: dest, name: src.lastPathComponent, isDirectory: sourceIsDirectory)
             }
             if let placed = try place(src, at: target, move: move, remaining: sources.count - i - 1) {
                 results.append(placed)
             }
         }
+    }
+
+    private static func sameDirectory(_ a: URL, _ b: URL) -> Bool {
+        var first = stat(), second = stat()
+        return stat(a.path, &first) == 0 && stat(b.path, &second) == 0 &&
+            (first.st_mode & S_IFMT) == S_IFDIR && (second.st_mode & S_IFMT) == S_IFDIR &&
+            first.st_dev == second.st_dev && first.st_ino == second.st_ino
     }
 
     /// Places `src` at `target` resolving conflicts. Returns the final URL or nil if skipped.

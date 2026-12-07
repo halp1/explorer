@@ -82,6 +82,58 @@ final class FileOperationTests: XCTestCase {
         XCTAssertTrue(t.exists("a 2.txt"))
     }
 
+    func testMoveToSameFolderThroughAlternatePathsKeepsSource() throws {
+        let t = TempDir()
+        let source = t.file("Café/item.txt", "original")
+        let folder = source.deletingLastPathComponent()
+        let alias = t.url.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        let decomposed = t.url.appendingPathComponent("Cafe\u{301}")
+        XCTAssertTrue(FileNaming.defaultExists(decomposed))
+
+        for destination in [alias, decomposed] {
+            let op = FileOperation(kind: .move, sources: [source], destination: destination)
+            op.trasher = trasher(t)
+            op.resolver = { _ in
+                XCTFail("Moving into the same directory should not ask to replace the source")
+                return ConflictAnswer(.replace)
+            }
+            _ = run(op)
+            XCTAssertEqual(t.read("Café/item.txt"), "original")
+            XCTAssertTrue(op.results.isEmpty)
+            XCTAssertNil(op.undo)
+            guard t.exists("Café/item.txt") else { return }
+        }
+    }
+
+    func testCopySymlinkIntoItsReferentPreservesTheLink() throws {
+        let t = TempDir()
+        let destination = t.dir("folder")
+        let link = t.url.appendingPathComponent("link")
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: link, withDestinationURL: destination)
+        let op = run(FileOperation(kind: .copy, sources: [link], destination: destination))
+        XCTAssertTrue(op.errors.isEmpty)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("link").path), destination.path)
+    }
+
+    func testCopyIntoDescendantThroughAlternatePathDoesNotReplaceExistingItem() throws {
+        let t = TempDir()
+        let source = t.dir("Café")
+        t.file("Café/child/Café/existing.txt", "existing")
+        let destination = t.url.appendingPathComponent("Cafe\u{301}/child")
+        let op = FileOperation(kind: .copy, sources: [source], destination: destination)
+        op.trasher = trasher(t)
+        op.resolver = { _ in
+            XCTFail("A copy into a descendant should be rejected before looking for conflicts")
+            return ConflictAnswer(.replace)
+        }
+        _ = run(op)
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertEqual(t.read("Café/child/Café/existing.txt"), "existing")
+        XCTAssertNil(op.undo)
+    }
+
     func testConflictSkipKeepBothReplace() {
         for (decision, check) in [(ConflictDecision.skip, "old"), (.replace, "new")] {
             let t = TempDir()
