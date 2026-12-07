@@ -5,6 +5,8 @@ import ExplorerKit
 
 /// Everything one tab shows: location, history, contents, selection and view options.
 final class BrowserState: ObservableObject {
+    typealias DirectoryLister = (URL, Bool, Bool) throws -> [FileItem]
+
     let prefs = Preferences.shared
     static let sessionStart = Date()
 
@@ -39,14 +41,16 @@ final class BrowserState: ObservableObject {
     private var spotlight: SpotlightSearch?
     private var fullScan: FullScanSearch?
     private var loadToken = UUID()
+    private let listDirectory: DirectoryLister
     private var hasStartedLoading = false
     private var suppressOptionSave = false
 
     /// Asks the user for an archive password (shows malware warning first). nil = cancelled.
     var passwordProvider: ((URL) -> String?)?
 
-    init(location: Location) {
+    init(location: Location, listDirectory: @escaping DirectoryLister = FileItemLoader.list) {
         self.location = Self.normalized(location)
+        self.listDirectory = listDirectory
         self.options = Preferences.shared.defaultViewOptions
         applyRememberedOptions()
     }
@@ -268,9 +272,9 @@ final class BrowserState: ObservableObject {
                 failLoad(token, OpError.message("This location is not a local folder."))
                 return
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, listDirectory] in
                 do {
-                    let list = try FileItemLoader.list(dir, includeHidden: hidden, preferPathNames: preferPath)
+                    let list = try listDirectory(dir, hidden, preferPath)
                     DispatchQueue.main.async { self?.finishLoad(token, list) }
                 } catch {
                     DispatchQueue.main.async { self?.failLoad(token, error) }
@@ -388,11 +392,12 @@ final class BrowserState: ObservableObject {
             go(.directory(up))
             return
         }
-        let token = loadToken
+        let token = UUID()
+        loadToken = token
         let hidden = options.showHidden
         let preferPath = prefs.preferPathNames
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let list = (try? FileItemLoader.list(dir, includeHidden: hidden, preferPathNames: preferPath)) ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, listDirectory] in
+            let list = (try? listDirectory(dir, hidden, preferPath)) ?? []
             DispatchQueue.main.async { self?.finishLoad(token, list) }
         }
         refreshGit(dir)
