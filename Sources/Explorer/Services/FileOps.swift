@@ -417,29 +417,46 @@ final class FileOps: ObservableObject {
     // MARK: Rename
 
     @discardableResult
-    func rename(_ url: URL, to name: String, window: NSWindow?) -> URL? {
+    func rename(_ url: URL, to name: String, window: NSWindow?,
+                showError: (String, String, NSWindow?) -> Void = Alerts.error) -> URL? {
         guard admit([url], window: window) else { return nil }
         if let err = FileNaming.validate(name, in: url.deletingLastPathComponent()) {
-            Alerts.error("Error while renaming", name.trimmingCharacters(in: .whitespaces).isEmpty ? String(format: "Unable to rename “%@”: The new name cannot be empty.", url.lastPathComponent) : err, window: window)
+            showError("Error while renaming", name.trimmingCharacters(in: .whitespaces).isEmpty ? String(format: "Unable to rename “%@”: The new name cannot be empty.", url.lastPathComponent) : err, window)
             return nil
         }
         guard name != url.lastPathComponent else { return url }
         let dest = url.deletingLastPathComponent().appendingPathComponent(name)
         do {
             if name.lowercased() == url.lastPathComponent.lowercased() {
-                // case-only rename on case-insensitive volumes
-                let tmp = url.deletingLastPathComponent().appendingPathComponent(".rename-\(UUID().uuidString)")
-                try FileManager.default.moveItem(at: url, to: tmp)
-                try FileManager.default.moveItem(at: tmp, to: dest)
+                try renameCaseOnly(url, to: dest)
             } else {
                 try FileManager.default.moveItem(at: url, to: dest)
             }
         } catch {
-            Alerts.error("Error while renaming", error.localizedDescription, window: window)
+            showError("Error while renaming", error.localizedDescription, window)
             return nil
         }
         history.record("Rename", .moved([MovePair(from: url, to: dest)]))
         return dest
+    }
+
+    private func renameCaseOnly(_ source: URL, to destination: URL) throws {
+        if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+        guard code == .ENOTSUP else { throw POSIXError(code) }
+
+        let fm = FileManager.default
+        let temporary = source.deletingLastPathComponent().appendingPathComponent(".rename-\(UUID().uuidString)")
+        try fm.moveItem(at: source, to: temporary)
+        do {
+            try fm.moveItem(at: temporary, to: destination)
+        } catch let renameError {
+            do { try fm.moveItem(at: temporary, to: source) }
+            catch {
+                throw OpError.message("\(renameError.localizedDescription) The original item is at “\(temporary.path)”.")
+            }
+            throw renameError
+        }
     }
 
     // MARK: Misc
