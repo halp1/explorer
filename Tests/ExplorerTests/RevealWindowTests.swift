@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ExplorerKit
 import XCTest
 @testable import Explorer
@@ -21,10 +22,12 @@ final class RevealWindowTests: XCTestCase {
             try? FileManager.default.removeItem(at: fixture)
         }
         let state = controller.state
-        let deadline = Date().addingTimeInterval(5)
-        while (state.items.isEmpty || state.loading) && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        }
+        let revealed = expectation(description: "Revealed file selected")
+        let observation = state.$selection
+            .filter { $0.map(\.url.lastPathComponent) == ["download.pdf"] }
+            .prefix(1).sink { _ in revealed.fulfill() }
+        wait(for: [revealed], timeout: 5)
+        withExtendedLifetime(observation) {}
         XCTAssertEqual(Set(state.items.map(\.url.lastPathComponent)), ["other.txt", "download.pdf"])
         XCTAssertEqual(state.selection.map(\.url.lastPathComponent), ["download.pdf"])
     }
