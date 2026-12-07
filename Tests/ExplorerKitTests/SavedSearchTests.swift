@@ -15,6 +15,17 @@ final class SavedSearchTests: XCTestCase {
         }
     }
 
+    func testLiveNameSearchMatchesQuestionMarksAndAsterisksLiterally() {
+        for (query, match, unrelated) in [
+            ("plan?", "My PLAN?.txt", "My planA.txt"),
+            ("50% *off*", "Coupon 50% *OFF*.txt", "Coupon 50% sale off today.txt")
+        ] {
+            let predicate = SpotlightSearch.namePredicate(query)
+            XCTAssertTrue(predicate.evaluate(with: ["kMDItemFSName": match]), query)
+            XCTAssertFalse(predicate.evaluate(with: ["kMDItemFSName": unrelated]), query)
+        }
+    }
+
     /// NSPredicate raises an Objective-C exception on a malformed query, which no Swift catch can stop.
     func testMalformedRawQueryIsRejectedInsteadOfRaising() {
         for raw in ["(kMDItemFSName = \"*Bob's \"notes\"*\"cd)", "garbage ((", ""] {

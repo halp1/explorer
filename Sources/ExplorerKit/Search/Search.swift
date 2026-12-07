@@ -80,7 +80,8 @@ public final class SpotlightSearch: NSObject {
     // MARK: Predicates
 
     public static func namePredicate(_ text: String) -> NSPredicate {
-        NSPredicate(format: "%K LIKE[cd] %@", NSMetadataItemFSNameKey, "*\(text)*")
+        rawQueryPredicate(nameRawQuery(text))
+            ?? NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, text)
     }
 
     public static func recentPredicate(days: Int, now: Date = Date()) -> NSPredicate {
