@@ -94,6 +94,26 @@ final class FileOperationTests: XCTestCase {
         XCTAssertNil(op.undo)
     }
 
+    func testSuccessfulReplacementMoveRemainsUndoable() throws {
+        let t = TempDir()
+        let source = t.file("src/report.txt", "incoming")
+        let target = t.file("dst/report.txt", "existing")
+        let trash = trasher(t)
+        let op = FileOperation(kind: .move, sources: [source], destination: target.deletingLastPathComponent())
+        op.trasher = trash
+        op.resolver = { _ in ConflictAnswer(.replace) }
+        _ = run(op)
+
+        XCTAssertTrue(op.errors.isEmpty)
+        XCTAssertFalse(t.exists("src/report.txt"))
+        XCTAssertEqual(t.read("dst/report.txt"), "incoming")
+        let history = UndoHistory()
+        history.record("Replace", try XCTUnwrap(op.undo))
+        try history.undo(trash: trash)
+        XCTAssertEqual(t.read("src/report.txt"), "incoming")
+        XCTAssertEqual(t.read("dst/report.txt"), "existing")
+    }
+
     func testCopyIntoSameFolderMakesUniqueName() {
         let t = TempDir()
         let a = t.file("a.txt")
