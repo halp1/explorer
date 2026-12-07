@@ -40,24 +40,28 @@ then
 fi
 
 target=$1
+case $target in
+	/*|"") path=$target ;;
+	*) path="./$target" ;;
+esac
 
-if [ -d "$target" ]
+# Keep trailing newlines in path components through command substitution.
+physical_dir() {
+	cd -P -- "$1" && printf '%s.' "$PWD"
+}
+
+if [ -d "$path" ]
 then
-	abs=$(cd "$target" && pwd -P)
-	if [ "${abs: -1}" != "/" ]
-	then
-		abs="$abs/"
-	fi
+	abs=$(physical_dir "$path")
+	abs=${abs%.}
+	abs="${abs%/}/"
 	scheme=explorer
-elif [ -e "$target" ]
+elif [ -e "$path" ] || [ -L "$path" ]
 then
-	dir=$(cd "$(dirname "$target")" && pwd -P)
-	if [ "${dir: -1}" != "/" ]
-	then
-		abs="$dir/$(basename "$target")"
-	else
-		abs="$dir$(basename "$target")"
-	fi
+	parent=${path%/*}
+	dir=$(physical_dir "${parent:-/}")
+	dir=${dir%.}
+	abs="${dir%/}/${path##*/}"
 	scheme=explorerreveal
 else
 	echo "explorer: no such file or directory: $target" >&2
