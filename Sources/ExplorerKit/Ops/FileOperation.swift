@@ -364,11 +364,21 @@ public final class FileOperation: ObservableObject, Identifiable {
     private func moveItem(_ src: URL, to dst: URL, replacing: stat?) throws -> Bool {
         let fm = FileManager.default
         if Self.sameVolume(src, dst.deletingLastPathComponent()) {
+            let previousReplacementCount = trashedReplaced.count
             do {
                 if let replacing { try replaceExisting(dst, expected: replacing) }
                 try fm.moveItem(at: src, to: dst)
             } catch {
-                if !reportError(error, src) { throw OpError.cancelled }
+                var failure = error
+                if trashedReplaced.count > previousReplacementCount, let replacement = trashedReplaced.last {
+                    do {
+                        try fm.moveItem(at: replacement.to, to: replacement.from)
+                        trashedReplaced.removeLast()
+                    } catch {
+                        failure = OpError.message("\(failure.localizedDescription) The original destination remains in Trash at “\(replacement.to.path)”.")
+                    }
+                }
+                if !reportError(failure, src) { throw OpError.cancelled }
                 return false
             }
             moved.append(MovePair(from: src, to: dst))

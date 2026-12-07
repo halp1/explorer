@@ -74,6 +74,26 @@ final class FileOperationTests: XCTestCase {
         XCTAssertTrue(t.exists("d/a.txt")); XCTAssertFalse(t.exists("a.txt"))
     }
 
+    func testFailedSameVolumeReplaceMoveKeepsOriginalDestination() throws {
+        let t = TempDir()
+        let source = t.file("src/report.txt", "incoming")
+        let target = t.file("dst/report.txt", "existing")
+        let fm = FileManager.default
+        try fm.setAttributes([.immutable: true], ofItemAtPath: source.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: source.path) }
+
+        let op = FileOperation(kind: .move, sources: [source], destination: target.deletingLastPathComponent())
+        op.trasher = trasher(t)
+        op.resolver = { _ in ConflictAnswer(.replace) }
+        _ = run(op)
+
+        XCTAssertFalse(op.errors.isEmpty)
+        XCTAssertEqual(t.read("src/report.txt"), "incoming")
+        XCTAssertEqual(t.read("dst/report.txt"), "existing")
+        XCTAssertTrue(op.results.isEmpty)
+        XCTAssertNil(op.undo)
+    }
+
     func testCopyIntoSameFolderMakesUniqueName() {
         let t = TempDir()
         let a = t.file("a.txt")
