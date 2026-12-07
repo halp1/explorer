@@ -2,6 +2,20 @@ import XCTest
 @testable import ExplorerKit
 
 final class PathCompletionTests: XCTestCase {
+    func testExplicitDotPrefixCompletesHiddenFoldersOnly() {
+        let t = TempDir()
+        t.dir(".config/cache")
+        t.dir(".cache")
+        t.dir("config")
+        t.file(".config-file")
+        let root = t.url.path
+
+        XCTAssertEqual(PathCompletion.candidates(for: root + "/"), [root + "/config/"])
+        XCTAssertEqual(PathCompletion.candidates(for: root + "/."), [root + "/.cache/", root + "/.config/"])
+        XCTAssertEqual(PathCompletion.candidates(for: root + "/.CON"), [root + "/.config/"])
+        XCTAssertEqual(PathCompletion.candidates(for: root + "/.config/"), [root + "/.config/cache/"])
+    }
+
     func testGoToFolderCompletions() throws {
         let t = TempDir()
         for d in ["Photos", "photo 10", "photo 2", "Projects", ".private", "Écoles"] { t.dir(d) }
