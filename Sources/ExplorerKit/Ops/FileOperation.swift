@@ -426,26 +426,50 @@ public final class FileOperation: ObservableObject, Identifiable {
     private func discardCopyStage(_ stage: URL) {
         let fm = FileManager.default
         if (try? fm.removeItem(at: stage)) != nil { return }
-        // A failed publication may have left copies with the source's flags and modes.
+        // A failed copy or publication may have left items with the source's flags, modes and ACLs.
+        _ = Self.removeExtendedACL(stage)
         guard let items = fm.enumerator(at: stage, includingPropertiesForKeys: nil) else { return }
         for case let item as URL in items {
             var info = stat()
             guard lstat(item.path, &info) == 0 else { continue }
             let removableFlags = info.st_flags & ~Self.copyBlockingFlags
             if removableFlags != info.st_flags { _ = lchflags(item.path, removableFlags) }
+            _ = Self.removeExtendedACL(item)
             if (info.st_mode & S_IFMT) == S_IFDIR { _ = chmod(item.path, 0o700) }
         }
         try? fm.removeItem(at: stage)
     }
 
+    /// Clears an item's extended ACL. A "deny delete" entry, as on ~/Documents, blocks renaming and removing it.
+    @discardableResult
+    private static func removeExtendedACL(_ url: URL) -> Bool {
+        guard let empty = acl_init(0) else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        return acl_set_link_np(url.path, ACL_TYPE_EXTENDED, empty) == 0
+    }
+
     private func publishCopy(_ payload: URL, to dst: URL, replacing: stat?) throws {
+        func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var info = stat()
-        guard lstat(payload.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard lstat(payload.path, &info) == 0 else { throw posixError() }
+        let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+
+        // Moving the payload out of the staging folder needs the copied metadata held back:
+        // locks and deny-delete ACLs block any rename, and an unwritable folder cannot change parents.
         let flags = info.st_flags
         let movableFlags = flags & ~Self.copyBlockingFlags
         if flags != movableFlags {
-            guard lchflags(payload.path, movableFlags) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard lchflags(payload.path, movableFlags) == 0 else { throw posixError() }
         }
+        let acl = acl_get_link_np(payload.path, ACL_TYPE_EXTENDED)
+        defer { if let acl { acl_free(UnsafeMutableRawPointer(acl)) } }
+        if acl != nil, !Self.removeExtendedACL(payload) { throw posixError() }
+        let mode = info.st_mode & 0o7777
+        let movableMode = isDirectory ? mode | S_IRWXU : mode
+        if movableMode != mode {
+            guard chmod(payload.path, movableMode) == 0 else { throw posixError() }
+        }
+
         if let replacing, let replacement = try replaceExisting(dst, expected: replacing) {
             undoSteps.append(.trashed([replacement]))
         }
@@ -454,9 +478,16 @@ public final class FileOperation: ObservableObject, Identifiable {
             guard code == .ENOTSUP else { throw POSIXError(code) }
             try FileManager.default.moveItem(at: payload, to: dst)
         }
-        if flags != movableFlags, lchflags(dst.path, flags) != 0 {
+
+        // The copy is published. Restore its metadata, locks last since they block the other changes.
+        var restored = true
+        if movableMode != mode, chmod(dst.path, mode) != 0 { restored = false }
+        if restored, let acl, acl_set_link_np(dst.path, ACL_TYPE_EXTENDED, acl) != 0 { restored = false }
+        if restored, flags != movableFlags, lchflags(dst.path, flags) != 0 { restored = false }
+        if !restored {
+            let error = posixError()
             undoSteps.append(.created([dst]))
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            throw error
         }
     }
 
