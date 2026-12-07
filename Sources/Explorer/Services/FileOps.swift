@@ -10,6 +10,7 @@ final class FileOps: ObservableObject {
     let history = UndoHistory()
     let prefs: Preferences
     private let trashOverride: Trasher?
+    private let resolveConflict: (Conflict, NSWindow?) -> ConflictAnswer
     /// The clipboard. Injectable so tests never touch the user's real one.
     let pasteboard: NSPasteboard
     /// Shows the "Clipboard Replaced" notice. Injectable so tests can observe it without a modal alert.
@@ -17,16 +18,19 @@ final class FileOps: ObservableObject {
         Alerts.info("Clipboard Replaced", "The clipboard was replaced while items cut to Trash were waiting to be pasted. Those items remain in Trash.", window: window)
     }
 
-    init(preferences: Preferences = .shared, trasher: Trasher? = nil, pasteboard: NSPasteboard = .general) {
+    init(preferences: Preferences = .shared, trasher: Trasher? = nil, pasteboard: NSPasteboard = .general,
+         resolveConflict: @escaping (Conflict, NSWindow?) -> ConflictAnswer = ConflictPrompt.ask) {
         prefs = preferences
         trashOverride = trasher
         self.pasteboard = pasteboard
+        self.resolveConflict = resolveConflict
     }
 
     /// Internal (Explorer-style) cut: items waiting to be moved on paste.
     @Published private(set) var internalCut: [URL] = []
     /// Cut via Trash: original → location in trash, plus the pasteboard change count we wrote.
     private var cutViaTrash: (pairs: [MovePair], changeCount: Int)?
+    private var cutPasteInFlight: Set<Int> = []
     private var pendingUndoOperation: UUID?
     private weak var pendingUndoWindow: NSWindow?
 
@@ -65,7 +69,7 @@ final class FileOps: ObservableObject {
             return op
         }
         op.trasher = trasher
-        op.resolver = { [weak window] c in ConflictPrompt.ask(c, window: window) }
+        op.resolver = { [resolveConflict, weak window] conflict in resolveConflict(conflict, window) }
         op.errorHandler = { [weak self, weak window] e, u in self?.askContinue(after: e, item: u, kind: kind, window: window) ?? false }
         op.onFinish = { [weak self] op in
             guard let self else { return }
@@ -300,18 +304,38 @@ final class FileOps: ObservableObject {
         switch mode {
         case .symlinks: start(.link, urls, to: dest, window: window, completion: done)
         case .aliases: start(.alias, urls, to: dest, window: window, completion: done)
-        case .move: start(.move, urls, to: dest, window: window, completion: done)
-        case .auto:
+        case .auto, .move:
             if let c = cutViaTrash, pasteboard.changeCount == c.changeCount {
-                cutViaTrash = nil
-                pasteboard.clearContents()
-                start(.move, c.pairs.map(\.to), to: dest, window: window, title: "Paste", completion: done)
+                guard cutPasteInFlight.insert(c.changeCount).inserted else { return }
+                start(.move, c.pairs.map(\.to), to: dest, window: window, title: mode == .auto ? "Paste" : nil) { [weak self] op in
+                    self?.finishCutPaste(changeCount: c.changeCount)
+                    done(op)
+                }
+            } else if mode == .move {
+                start(.move, urls, to: dest, window: window, completion: done)
             } else if !internalCut.isEmpty, Set(internalCut) == Set(urls) {
                 internalCut = []
                 start(.move, urls, to: dest, window: window, completion: done)
             } else {
                 start(.copy, urls, to: dest, window: window, completion: done)
             }
+        }
+    }
+
+    private func finishCutPaste(changeCount: Int) {
+        cutPasteInFlight.remove(changeCount)
+        guard let cut = cutViaTrash, cut.changeCount == changeCount,
+              pasteboard.changeCount == changeCount else { return }
+
+        // A partial folder merge can report a destination while leaving skipped children in Trash.
+        let remaining = cut.pairs.filter { FileNaming.defaultExists($0.to) }
+        guard remaining.count != cut.pairs.count else { return }
+        pasteboard.clearContents()
+        if remaining.isEmpty {
+            cutViaTrash = nil
+        } else {
+            pasteboard.writeObjects(remaining.map(\.to) as [NSURL])
+            cutViaTrash = (remaining, pasteboard.changeCount)
         }
     }
 

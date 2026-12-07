@@ -24,11 +24,11 @@ final class CutViaTrashTests: XCTestCase {
         try? FileManager.default.removeItem(at: fixture)
     }
 
-    private func ops(cutViaTrash: Bool) throws -> FileOps {
+    private func ops(cutViaTrash: Bool, resolveConflict: @escaping (Conflict, NSWindow?) -> ConflictAnswer = ConflictPrompt.ask) throws -> FileOps {
         let prefs = Preferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
         prefs.cutViaTrash = cutViaTrash
         let trash = Trasher(privateTrashRoot: fixture.appendingPathComponent("trash", isDirectory: true), useSystemTrash: false)
-        return FileOps(preferences: prefs, trasher: trash, pasteboard: pasteboard)
+        return FileOps(preferences: prefs, trasher: trash, pasteboard: pasteboard, resolveConflict: resolveConflict)
     }
 
     private func file(_ name: String) throws -> URL {
@@ -124,5 +124,64 @@ final class CutViaTrashTests: XCTestCase {
         XCTAssertTrue(ops.internalCut.isEmpty)
         settle(ops) { ops.paste(into: dest, window: nil) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: d.path))
+    }
+
+    func testSkippedOrCancelledCutPasteCanRetryOnlyTheRemainingItem() throws {
+        for decision in [ConflictDecision.skip, .cancel] {
+            let source = fixture.appendingPathComponent(UUID().uuidString)
+            let dest = source.appendingPathComponent("dest")
+            let retry = source.appendingPathComponent("retry")
+            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: retry, withIntermediateDirectories: true)
+            let first = try file(source.lastPathComponent + "/first.txt")
+            let blocked = try file(source.lastPathComponent + "/blocked.txt")
+            let conflict = dest.appendingPathComponent("blocked.txt")
+            try Data("existing".utf8).write(to: conflict)
+            let ops = try ops(cutViaTrash: true) { _, _ in ConflictAnswer(decision) }
+            settle(ops) { ops.cut([first, blocked], window: nil) }
+            let inTrash = ops.clipboardURLs
+            let firstInTrash = try XCTUnwrap(inTrash.first)
+            let blockedInTrash = try XCTUnwrap(inTrash.dropFirst().first)
+            XCTAssertEqual(inTrash.count, 2)
+
+            settle(ops) { ops.paste(into: dest, window: nil) }
+            XCTAssertTrue(FileNaming.defaultExists(dest.appendingPathComponent(firstInTrash.lastPathComponent)))
+            XCTAssertEqual(try String(contentsOf: conflict), "existing")
+            XCTAssertEqual(ops.clipboardURLs, [blockedInTrash])
+            XCTAssertTrue(FileNaming.defaultExists(blockedInTrash))
+
+            settle(ops) { ops.paste(into: retry, window: nil) }
+            XCTAssertTrue(FileNaming.defaultExists(retry.appendingPathComponent(blockedInTrash.lastPathComponent)))
+            XCTAssertFalse(FileNaming.defaultExists(blockedInTrash))
+            XCTAssertTrue(ops.clipboardURLs.isEmpty)
+        }
+    }
+
+    func testPendingCutPasteRejectsDuplicateMoveAndPreservesNewCopy() throws {
+        let blocked = try file("blocked.txt")
+        let other = try file("other.txt")
+        let dest = fixture.appendingPathComponent("dest")
+        let duplicateDest = fixture.appendingPathComponent("duplicate")
+        try FileManager.default.createDirectory(at: duplicateDest, withIntermediateDirectories: true)
+        let conflict = dest.appendingPathComponent("blocked.txt")
+        try Data("existing".utf8).write(to: conflict)
+        var duringConflict: (() -> Void)?
+        let ops = try ops(cutViaTrash: true) { _, _ in
+            DispatchQueue.main.sync { duringConflict?() }
+            return ConflictAnswer(.keepBoth)
+        }
+        settle(ops) { ops.cut([blocked], window: nil) }
+        let inTrash = try XCTUnwrap(ops.clipboardURLs.first)
+        let privateBoard = try XCTUnwrap(pasteboard)
+        duringConflict = { [weak ops] in
+            guard let ops else { return }
+            ops.paste(into: duplicateDest, mode: .move, window: nil)
+            XCTAssertEqual(ops.running.count, 1)
+            privateBoard.clearContents()
+            XCTAssertTrue(privateBoard.writeObjects([other as NSURL]))
+        }
+        settle(ops) { ops.paste(into: dest, window: nil) }
+        XCTAssertFalse(FileNaming.defaultExists(inTrash))
+        XCTAssertEqual(ops.clipboardURLs, [other])
     }
 }

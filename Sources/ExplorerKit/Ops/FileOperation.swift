@@ -83,7 +83,7 @@ public final class FileOperation: ObservableObject, Identifiable {
     public var resolver: ConflictResolver = { _ in ConflictAnswer(.keepBoth) }
     public var errorHandler: ((Error, URL) -> Bool)?  // return true to continue, false to abort
     public var onFinish: ((FileOperation) -> Void)?
-    public var trasher = Trasher()
+    public lazy var trasher = Trasher()
 
     private var cancelled = false
     private let pauseLock = NSCondition()
