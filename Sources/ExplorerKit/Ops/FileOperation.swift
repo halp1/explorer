@@ -92,9 +92,8 @@ public final class FileOperation: ObservableObject, Identifiable {
     private var stickyFolder: ConflictDecision?
     private var bytesSinceUpdate: Int64 = 0
     private var lastUpdate = Date.distantPast
-    private var created: [URL] = []
-    private var moved: [MovePair] = []
-    private var trashedReplaced: [MovePair] = []
+    // Later replacements can displace earlier results at the same destination.
+    private var undoSteps: [UndoAction] = []
 
     public init(kind: FileOperationKind, sources: [URL], destination: URL?) {
         self.kind = kind
@@ -183,11 +182,7 @@ public final class FileOperation: ObservableObject, Identifiable {
     }
 
     private func finish(_ s: OperationState) {
-        var parts: [UndoAction] = []
-        if !trashedReplaced.isEmpty { parts.append(.trashed(trashedReplaced)) }
-        if !moved.isEmpty { parts.append(.moved(moved)) }
-        if !created.isEmpty { parts.append(.created(created)) }
-        undo = parts.isEmpty ? nil : (parts.count == 1 ? parts[0] : .composite(parts))
+        undo = undoSteps.count > 1 ? .composite(undoSteps) : undoSteps.first
         let r = results
         DispatchQueue.main.async {
             self.results = r
@@ -308,7 +303,7 @@ public final class FileOperation: ObservableObject, Identifiable {
             guard try moveItem(src, to: target, replacing: replacing) else { return nil }
         } else {
             guard try copyItem(src, to: target, replacing: replacing) else { return nil }
-            created.append(target)
+            undoSteps.append(.created([target]))
         }
         return target
     }
@@ -342,17 +337,16 @@ public final class FileOperation: ObservableObject, Identifiable {
         return a.decision
     }
 
-    private func replaceExisting(_ url: URL, expected: stat) throws {
+    private func replaceExisting(_ url: URL, expected: stat) throws -> MovePair? {
         var current = stat()
         if lstat(url.path, &current) != 0 {
-            if errno == ENOENT { return }
+            if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         guard current.st_dev == expected.st_dev, current.st_ino == expected.st_ino else {
             throw POSIXError(.EEXIST)
         }
-        let t = try trasher.trash(url)
-        trashedReplaced.append(MovePair(from: url, to: t))
+        return MovePair(from: url, to: try trasher.trash(url))
     }
 
     private func countSkipped(_ src: URL) {
@@ -364,16 +358,17 @@ public final class FileOperation: ObservableObject, Identifiable {
     private func moveItem(_ src: URL, to dst: URL, replacing: stat?) throws -> Bool {
         let fm = FileManager.default
         if Self.sameVolume(src, dst.deletingLastPathComponent()) {
-            let previousReplacementCount = trashedReplaced.count
+            var replacement: MovePair?
             do {
-                if let replacing { try replaceExisting(dst, expected: replacing) }
+                if let replacing { replacement = try replaceExisting(dst, expected: replacing) }
+                if let replacement { undoSteps.append(.trashed([replacement])) }
                 try fm.moveItem(at: src, to: dst)
             } catch {
                 var failure = error
-                if trashedReplaced.count > previousReplacementCount, let replacement = trashedReplaced.last {
+                if let replacement {
                     do {
                         try fm.moveItem(at: replacement.to, to: replacement.from)
-                        trashedReplaced.removeLast()
+                        undoSteps.removeLast()
                     } catch {
                         failure = OpError.message("\(failure.localizedDescription) The original destination remains in Trash at “\(replacement.to.path)”.")
                     }
@@ -381,16 +376,16 @@ public final class FileOperation: ObservableObject, Identifiable {
                 if !reportError(failure, src) { throw OpError.cancelled }
                 return false
             }
-            moved.append(MovePair(from: src, to: dst))
+            undoSteps.append(.moved([MovePair(from: src, to: dst)]))
             publish { $0.completedItems += 1 }
         } else {
             // Cross-volume: copy then remove source.
             guard try copyItem(src, to: dst, replacing: replacing) else { return false }
             do {
                 try fm.removeItem(at: src)
-                moved.append(MovePair(from: src, to: dst))
+                undoSteps.append(.moved([MovePair(from: src, to: dst)]))
             } catch {
-                created.append(dst)
+                undoSteps.append(.created([dst]))
                 if !reportError(error, src) { throw OpError.cancelled }
             }
         }
@@ -451,14 +446,16 @@ public final class FileOperation: ObservableObject, Identifiable {
         if flags != movableFlags {
             guard lchflags(payload.path, movableFlags) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
-        if let replacing { try replaceExisting(dst, expected: replacing) }
+        if let replacing, let replacement = try replaceExisting(dst, expected: replacing) {
+            undoSteps.append(.trashed([replacement]))
+        }
         if renamex_np(payload.path, dst.path, UInt32(RENAME_EXCL)) != 0 {
             let code = POSIXErrorCode(rawValue: errno) ?? .EIO
             guard code == .ENOTSUP else { throw POSIXError(code) }
             try FileManager.default.moveItem(at: payload, to: dst)
         }
         if flags != movableFlags, lchflags(dst.path, flags) != 0 {
-            created.append(dst)
+            undoSteps.append(.created([dst]))
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
@@ -518,7 +515,7 @@ public final class FileOperation: ObservableObject, Identifiable {
             let d = FileNaming.duplicateURL(for: s)
             publish { $0.currentName = s.lastPathComponent }
             guard try copyItem(s, to: d) else { continue }
-            created.append(d)
+            undoSteps.append(.created([d]))
             results.append(d)
         }
     }
@@ -526,13 +523,15 @@ public final class FileOperation: ObservableObject, Identifiable {
     // MARK: Trash / delete
 
     private func trashAll() throws {
+        var receipts: [MovePair] = []
+        // Keep a single receipt batch for Cut via Trash and retain it if cancelled.
+        defer { if !receipts.isEmpty { undoSteps.append(.trashed(receipts)) } }
         for s in sources {
             try checkpoint()
             publish { $0.currentName = s.lastPathComponent }
             do {
                 let t = try trasher.trash(s)
-                // Record each receipt immediately so cancelling a later item cannot discard it.
-                trashedReplaced.append(MovePair(from: s, to: t))
+                receipts.append(MovePair(from: s, to: t))
                 results.append(t)
             } catch {
                 if !reportError(error, s) { break }
@@ -568,7 +567,7 @@ public final class FileOperation: ObservableObject, Identifiable {
                     }
                     try FileManager.default.createSymbolicLink(at: target, withDestinationURL: s)
                 }
-                created.append(target)
+                undoSteps.append(.created([target]))
                 results.append(target)
             } catch {
                 if !reportError(error, s) { break }

@@ -114,6 +114,68 @@ final class FileOperationTests: XCTestCase {
         XCTAssertEqual(t.read("dst/report.txt"), "existing")
     }
 
+    func testBatchReplacementAtSameDestinationCanUndoRedoAndUndoAgain() throws {
+        for kind in [FileOperationKind.copy, .move] {
+            let t = TempDir()
+            let first = t.file("first/report.txt", "first incoming")
+            let second = t.file("second/report.txt", "second incoming")
+            let target = t.file("dst/report.txt", "original destination")
+            let trash = trasher(t)
+            let operation = FileOperation(kind: kind, sources: [first, second], destination: target.deletingLastPathComponent())
+            operation.trasher = trash
+            operation.resolver = { _ in ConflictAnswer(.replace, applyToAll: true) }
+            _ = run(operation)
+
+            func assertReplaced() {
+                XCTAssertEqual(t.read("dst/report.txt"), "second incoming", "\(kind)")
+                XCTAssertEqual(t.read("first/report.txt"), kind == .copy ? "first incoming" : nil, "\(kind)")
+                XCTAssertEqual(t.read("second/report.txt"), kind == .copy ? "second incoming" : nil, "\(kind)")
+            }
+            func assertRestored() {
+                XCTAssertEqual(t.read("dst/report.txt"), "original destination", "\(kind)")
+                XCTAssertEqual(t.read("first/report.txt"), "first incoming", "\(kind)")
+                XCTAssertEqual(t.read("second/report.txt"), "second incoming", "\(kind)")
+            }
+            XCTAssertEqual(operation.state, .done)
+            XCTAssertTrue(operation.errors.isEmpty)
+            assertReplaced()
+
+            let history = UndoHistory()
+            history.record(kind.undoTitle, try XCTUnwrap(operation.undo))
+            let fm = FileManager.default
+            let receipts = try fm.subpathsOfDirectory(atPath: trash.privateTrashRoot.path)
+                .filter { $0.hasSuffix("/report.txt") }
+                .map { trash.privateTrashRoot.appendingPathComponent($0) }
+            let payloads = try receipts.map { try String(contentsOf: $0, encoding: .utf8) }
+            XCTAssertEqual(payloads.sorted(), ["first incoming", "original destination"])
+            let original = try XCTUnwrap(receipts.first { (try? String(contentsOf: $0, encoding: .utf8)) == "original destination" })
+            try fm.setAttributes([.immutable: true], ofItemAtPath: original.path)
+            defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: original.path) }
+
+            // The last restore fails after both incoming items have already been processed.
+            XCTAssertThrowsError(try history.undo(trash: trash))
+            assertReplaced()
+            XCTAssertNotNil(history.undoTitle)
+            XCTAssertNil(history.redoTitle)
+            for (receipt, payload) in zip(receipts, payloads) {
+                XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), payload)
+            }
+
+            try fm.setAttributes([.immutable: false], ofItemAtPath: original.path)
+            do {
+                try history.undo(trash: trash)
+            } catch {
+                XCTFail("Undo should reverse both replacements for \(kind): \(error)")
+                continue
+            }
+            assertRestored()
+            try history.redo(trash: trash)
+            assertReplaced()
+            try history.undo(trash: trash)
+            assertRestored()
+        }
+    }
+
     func testCopyIntoSameFolderMakesUniqueName() {
         let t = TempDir()
         let a = t.file("a.txt")
