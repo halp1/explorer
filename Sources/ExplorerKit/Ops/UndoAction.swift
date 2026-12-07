@@ -52,12 +52,7 @@ public indirect enum UndoAction {
                 }
                 return (.trashed(pairs), .composite(rollbacks))
             case .moved(let pairs):
-                // Preflight before staging anything, including all sources of swaps and cycles.
-                let vacating = Set(pairs.map { $0.to.standardizedFileURL.path })
                 for p in pairs {
-                    if FileNaming.defaultExists(p.from) && !vacating.contains(p.from.standardizedFileURL.path) {
-                        throw OpError.undoConflict(p.from)
-                    }
                     _ = try fm.attributesOfItem(atPath: p.to.path)
                 }
                 var staged: [(MovePair, URL)] = []
@@ -66,6 +61,11 @@ public indirect enum UndoAction {
                     try fm.moveItem(at: p.to, to: tmp)
                     rollbacks.append(.moved([MovePair(from: p.to, to: tmp)]))
                     staged.append((p, tmp))
+                }
+                // A case-only rename and a swap can both occupy their own undo destinations.
+                // Once all moving items are staged, any remaining entry is a real conflict.
+                for p in pairs where FileNaming.defaultExists(p.from) {
+                    throw OpError.undoConflict(p.from)
                 }
                 var done: [MovePair] = []
                 for (p, tmp) in staged {

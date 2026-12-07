@@ -190,6 +190,32 @@ final class UndoHistoryTests: XCTestCase {
         XCTAssertEqual(t.read("moved.txt"), "payload")
     }
 
+    func testUndoRedoCaseOnlyRenameOnCaseInsensitiveVolume() throws {
+        let t = TempDir()
+        let lowercase = t.file("report.txt", "payload")
+        guard t.exists("REPORT.txt") else { throw XCTSkip("Requires a case-insensitive volume") }
+        let result = BatchRenamer.preview([RenameInput(url: lowercase)], steps: [.changeCase(.upper, target: .both)])
+        let history = UndoHistory()
+        history.record("Rename", try BatchRenamer.commit(result))
+        let fm = FileManager.default
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: t.url.path), ["REPORT.TXT"])
+        try history.undo()
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: t.url.path), ["report.txt"])
+        try history.redo()
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: t.url.path), ["REPORT.TXT"])
+        XCTAssertEqual(t.read("REPORT.TXT"), "payload")
+    }
+
+    func testUndoMoveDoesNotTreatDistinctHardLinkAsVacated() throws {
+        let t = TempDir()
+        let from = t.file("report.txt", "payload")
+        let to = t.url.appendingPathComponent("other.txt")
+        try FileManager.default.linkItem(at: from, to: to)
+        XCTAssertThrowsError(try UndoAction.moved([MovePair(from: from, to: to)]).perform())
+        XCTAssertEqual(t.read("report.txt"), "payload")
+        XCTAssertEqual(t.read("other.txt"), "payload")
+    }
+
     func testUndoRedoPreserveMoveCycles() throws {
         let t = TempDir()
         let first = t.file("first.txt", "second payload")
