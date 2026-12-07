@@ -331,7 +331,7 @@ final class FileOps: ObservableObject {
     // MARK: Create
 
     func newFolder(in dir: URL, name: String, moving selection: [URL] = [], window: NSWindow?) -> URL? {
-        guard admit([dir] + selection, window: window), FileNaming.validate(name) == nil else { return nil }
+        guard admit([dir] + selection, window: window), FileNaming.validate(name, in: dir) == nil else { return nil }
         let u = dir.appendingPathComponent(name, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: u, withIntermediateDirectories: false)
@@ -352,7 +352,7 @@ final class FileOps: ObservableObject {
     }
 
     func newFile(in dir: URL, name: String, template: DocumentTemplate, window: NSWindow?) -> URL? {
-        guard admit([dir], window: window), FileNaming.validate(name) == nil else { return nil }
+        guard admit([dir], window: window), FileNaming.validate(name, in: dir) == nil else { return nil }
         let u = dir.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: u.path) {
             Alerts.error("Error saving file", String(format: "Could not create an empty file “%@” because a file with such name already exists.", name), window: window)
@@ -367,7 +367,7 @@ final class FileOps: ObservableObject {
 
     /// Creates a file from the clipboard: text → .txt, RTF → .rtf, image → chosen format, URL → .webloc.
     func newFileFromClipboard(in dir: URL, name: String, imageType: UTType?, window: NSWindow?) -> URL? {
-        guard admit([dir], window: window), FileNaming.validate(name) == nil else { return nil }
+        guard admit([dir], window: window), FileNaming.validate(name, in: dir) == nil else { return nil }
         let pb = NSPasteboard.general
         let u = dir.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: u.path) {
@@ -419,7 +419,7 @@ final class FileOps: ObservableObject {
     @discardableResult
     func rename(_ url: URL, to name: String, window: NSWindow?) -> URL? {
         guard admit([url], window: window) else { return nil }
-        if let err = FileNaming.validate(name) {
+        if let err = FileNaming.validate(name, in: url.deletingLastPathComponent()) {
             Alerts.error("Error while renaming", name.trimmingCharacters(in: .whitespaces).isEmpty ? String(format: "Unable to rename “%@”: The new name cannot be empty.", url.lastPathComponent) : err, window: window)
             return nil
         }

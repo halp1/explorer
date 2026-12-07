@@ -80,7 +80,7 @@ struct BatchRenameView: View {
                 Spacer()
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
                 Button("Rename", action: onRename).keyboardShortcut(.defaultAction)
-                    .disabled(!model.results.contains { $0.changed && FileNaming.validate($0.newName) == nil })
+                    .disabled(!model.results.contains(where: \.canRename))
             }
         }
         .padding(16)

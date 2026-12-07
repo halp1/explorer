@@ -83,6 +83,9 @@ public struct RenameResult: Hashable, Sendable, Identifiable {
     public var newName: String
     public var error: String?
     public var changed: Bool { url.lastPathComponent != newName }
+    public var canRename: Bool {
+        changed && FileNaming.validate(newName, in: url.deletingLastPathComponent()) == nil
+    }
 }
 
 public enum BatchRenamer {
@@ -96,7 +99,9 @@ public enum BatchRenamer {
                 names[idx] = apply(step, to: names[idx], input: input, sequenceIndex: seq, calendar: calendar, now: now)
             }
         }
-        var results = zip(inputs, names).map { RenameResult(url: $0.url, newName: $1, error: FileNaming.validate($1)) }
+        var results = zip(inputs, names).map { input, name in
+            RenameResult(url: input.url, newName: name, error: FileNaming.validate(name, in: input.url.deletingLastPathComponent()))
+        }
         // Collision detection: among new names in the same directory, and against untouched existing files.
         var seen: [String: Int] = [:]
         let sourcePaths = Set(inputs.map { $0.url.standardizedFileURL.path })
@@ -242,7 +247,7 @@ public enum BatchRenamer {
     /// Performs renames safely (two-phase via temporary names to allow swaps). Returns the undo record.
     public static func commit(_ results: [RenameResult]) throws -> UndoAction {
         let fm = FileManager.default
-        let todo = results.filter { $0.changed && FileNaming.validate($0.newName) == nil }
+        let todo = results.filter(\.canRename)
         var temps: [(URL, URL, String)] = []  // original, temp, desired name
         var done: [MovePair] = []
         do {

@@ -40,20 +40,19 @@ public enum FileNaming {
     public static func uniqueURL(in dir: URL, name: String, isDirectory: Bool = false, exists: (URL) -> Bool = defaultExists) -> URL {
         let first = dir.appendingPathComponent(name, isDirectory: isDirectory)
         if !exists(first) { return first }
-        let ext = (name as NSString).pathExtension
-        var stem = (name as NSString).deletingPathExtension
-        if isDirectory { stem = name }
+        let ext = isDirectory ? "" : (name as NSString).pathExtension
+        var stem = isDirectory ? name : (name as NSString).deletingPathExtension
         // Strip an existing trailing " N"
         var start = 2
         if let r = stem.range(of: #" (\d+)$"#, options: .regularExpression), let n = Int(stem[r].dropFirst()) {
-            stem = String(stem[..<r.lowerBound]); start = n + 1
+            stem = String(stem[..<r.lowerBound])
+            if n < Int.max { start = n + 1 }
         }
         var i = start
         while true {
-            let candidate = (isDirectory || ext.isEmpty) ? "\(stem) \(i)" : "\(stem) \(i).\(ext)"
-            let u = dir.appendingPathComponent(candidate, isDirectory: isDirectory)
+            let u = suffixedURL(in: dir, stem: stem, extension: ext, suffix: " \(i)", isDirectory: isDirectory)
             if !exists(u) { return u }
-            i += 1
+            i = i == Int.max ? 2 : i + 1
         }
     }
 
@@ -69,23 +68,43 @@ public enum FileNaming {
         let isDir = url.hasDirectoryPath
         let ext = isDir ? "" : (name as NSString).pathExtension
         let stem = isDir ? name : (name as NSString).deletingPathExtension
-        func make(_ suffix: String) -> URL {
-            let n = ext.isEmpty ? "\(stem) \(suffix)" : "\(stem) \(suffix).\(ext)"
-            return dir.appendingPathComponent(n)
-        }
-        var u = make("copy")
+        var u = suffixedURL(in: dir, stem: stem, extension: ext, suffix: " copy", isDirectory: isDir)
         var i = 2
-        while defaultExists(u) { u = make("copy \(i)"); i += 1 }
+        while defaultExists(u) {
+            u = suffixedURL(in: dir, stem: stem, extension: ext, suffix: " copy \(i)", isDirectory: isDir)
+            i += 1
+        }
         return u
     }
 
+    private static func suffixedURL(in dir: URL, stem: String, extension ext: String, suffix: String, isDirectory: Bool) -> URL {
+        var stem = stem
+        var ext = ext
+        while true {
+            let name = stem + suffix + (ext.isEmpty ? "" : "." + ext)
+            let candidate = dir.appendingPathComponent(name, isDirectory: isDirectory)
+            // The filesystem decides how name length is measured. Remove whole characters.
+            guard exceedsPathLimit(candidate) else { return candidate }
+            if !stem.isEmpty { stem.removeLast() }
+            else if !ext.isEmpty { ext.removeLast() }
+            else { return candidate }
+        }
+    }
+
+    private static func exceedsPathLimit(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENAMETOOLONG
+    }
+
     /// Validates a user-entered file name.
-    public static func validate(_ name: String) -> String? {
+    public static func validate(_ name: String, in directory: URL? = nil) -> String? {
         let t = name.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return "The new name cannot be empty." }
         if t.contains("/") { return "The name can’t contain “/”." }
+        if t.contains("\0") { return "The name can’t contain a null character." }
         if t == "." || t == ".." { return "The name is reserved." }
-        if t.utf8.count > 255 { return "The name is too long." }
+        let tooLong = directory.map { exceedsPathLimit($0.appendingPathComponent(name)) } ?? (t.utf8.count > 255)
+        if tooLong { return "The name is too long." }
         return nil
     }
 }
