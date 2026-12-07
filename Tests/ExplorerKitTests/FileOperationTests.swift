@@ -134,6 +134,170 @@ final class FileOperationTests: XCTestCase {
         XCTAssertNil(op.undo)
     }
 
+    func testSkippedCopyFailureDoesNotPublishResultOrUndo() {
+        let t = TempDir()
+        let source = t.url.appendingPathComponent("missing.txt")
+        let dest = t.dir("dest")
+        let op = run(FileOperation(kind: .copy, sources: [source], destination: dest))
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertTrue(op.results.isEmpty)
+        XCTAssertNil(op.undo)
+    }
+
+    func testCopyOfFolderWithUnreadableChildReportsFailureAndLeavesNoPartialCopy() throws {
+        let t = TempDir()
+        let readable = t.file("folder/readable.txt", "readable")
+        let unreadable = t.file("folder/unreadable.txt", "unreadable")
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path) }
+        guard !fm.isReadableFile(atPath: unreadable.path) else { throw XCTSkip("The test user can read mode 000 files") }
+
+        let source = readable.deletingLastPathComponent()
+        let dest = t.dir("dest")
+        let op = run(FileOperation(kind: .copy, sources: [source], destination: dest))
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertTrue(op.results.isEmpty)
+        XCTAssertNil(op.undo)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dest.path), [])
+        XCTAssertTrue(t.exists("folder/unreadable.txt"))
+    }
+
+    func testFailedReplacementCopyLeavesOriginalDestinationInPlace() throws {
+        let t = TempDir()
+        let source = t.file("src/item.txt", "incoming")
+        t.file("dest/item.txt", "existing")
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: source.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path) }
+        guard !fm.isReadableFile(atPath: source.path) else { throw XCTSkip("The test user can read mode 000 files") }
+
+        let op = FileOperation(kind: .copy, sources: [source], destination: t.url.appendingPathComponent("dest"))
+        op.trasher = trasher(t)
+        op.resolver = { _ in ConflictAnswer(.replace) }
+        _ = run(op)
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertEqual(t.read("dest/item.txt"), "existing")
+        XCTAssertTrue(op.results.isEmpty)
+        XCTAssertNil(op.undo)
+    }
+
+    func testMergeOfUnreadableFolderReportsFailure() throws {
+        let t = TempDir()
+        let source = t.dir("src/folder")
+        t.file("src/folder/item.txt", "incoming")
+        t.file("dest/folder/item.txt", "existing")
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: source.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: source.path) }
+        guard !fm.isReadableFile(atPath: source.path) else { throw XCTSkip("The test user can read mode 000 files") }
+
+        let op = FileOperation(kind: .copy, sources: [source], destination: t.url.appendingPathComponent("dest"))
+        op.resolver = { _ in ConflictAnswer(.merge) }
+        _ = run(op)
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertEqual(t.read("dest/folder/item.txt"), "existing")
+        XCTAssertTrue(op.results.isEmpty)
+    }
+
+    func testCrossVolumeMoveKeepsSourceWhenChildCannotBeCopied() throws {
+        guard let volume = ProcessInfo.processInfo.environment["EXPLORER_TEST_OTHER_VOLUME"] else {
+            throw XCTSkip("Set EXPLORER_TEST_OTHER_VOLUME to a writable directory on a separate volume")
+        }
+        let t = TempDir()
+        let source = t.dir("src")
+        let unreadable = t.file("src/unreadable.txt", "keep me")
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path) }
+        guard !fm.isReadableFile(atPath: unreadable.path) else { throw XCTSkip("The test user can read mode 000 files") }
+
+        let dest = URL(fileURLWithPath: volume, isDirectory: true)
+            .appendingPathComponent("ExplorerTests-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dest) }
+        XCTAssertFalse(FileOperation.sameVolume(source, dest))
+        let op = run(FileOperation(kind: .move, sources: [source], destination: dest))
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertTrue(op.results.isEmpty)
+        XCTAssertNil(op.undo)
+        XCTAssertTrue(t.exists("src/unreadable.txt"))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dest.path), [])
+    }
+
+    func testCrossVolumeMoveStopsWhenUserCancelsAfterSourceRemovalFails() throws {
+        guard let volume = ProcessInfo.processInfo.environment["EXPLORER_TEST_OTHER_VOLUME"] else {
+            throw XCTSkip("Set EXPLORER_TEST_OTHER_VOLUME to a writable directory on a separate volume")
+        }
+        let t = TempDir()
+        let protected = t.dir("protected")
+        let first = t.file("protected/first.txt", "payload")
+        let second = t.file("second.txt")
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: protected.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: protected.path) }
+        guard !fm.isWritableFile(atPath: protected.path) else { throw XCTSkip("The test user can delete files from mode 555 directories") }
+
+        let dest = URL(fileURLWithPath: volume, isDirectory: true)
+            .appendingPathComponent("ExplorerTests-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dest) }
+        XCTAssertFalse(FileOperation.sameVolume(first, dest))
+        let op = FileOperation(kind: .move, sources: [first, second], destination: dest)
+        op.errorHandler = { _, _ in false }
+        _ = run(op)
+        XCTAssertEqual(op.state, .cancelled)
+        XCTAssertEqual(t.read("protected/first.txt"), "payload")
+        XCTAssertEqual(try String(contentsOf: dest.appendingPathComponent("first.txt"), encoding: .utf8), "payload")
+        XCTAssertTrue(t.exists("second.txt"))
+        XCTAssertFalse(fm.fileExists(atPath: dest.appendingPathComponent("second.txt").path))
+    }
+
+    func testLockedFileStaysLockedAfterCopy() throws {
+        let t = TempDir()
+        let source = t.file("locked.txt", "payload")
+        let directory = t.dir("dest")
+        let target = directory.appendingPathComponent("locked.txt")
+        let fm = FileManager.default
+        try fm.setAttributes([.immutable: true], ofItemAtPath: source.path)
+        defer {
+            for url in [source, target] {
+                try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
+            }
+        }
+        let op = run(FileOperation(kind: .copy, sources: [source], destination: directory))
+        XCTAssertTrue(op.errors.isEmpty)
+        XCTAssertEqual(t.read("dest/locked.txt"), "payload")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: target.path)[.immutable] as? Bool, true)
+    }
+
+    func testFailedPublishCleansUpStagedLockedFiles() throws {
+        let t = TempDir()
+        let locked = t.file("src/folder/locked.txt", "incoming")
+        let original = t.dir("dest/folder")
+        let fm = FileManager.default
+        defer {
+            for url in [original, locked] {
+                try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
+            }
+            // Let the fixture clean up even when a regression leaves a locked staged file.
+            if let files = fm.enumerator(at: t.url, includingPropertiesForKeys: nil) {
+                for case let url as URL in files where url.lastPathComponent == "locked.txt" {
+                    try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
+                }
+            }
+        }
+        try fm.setAttributes([.immutable: true], ofItemAtPath: locked.path)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: original.path)
+        let destination = original.deletingLastPathComponent()
+        let op = FileOperation(kind: .copy, sources: [locked.deletingLastPathComponent()], destination: destination)
+        op.trasher = trasher(t)
+        op.resolver = { _ in ConflictAnswer(.replace) }
+        _ = run(op)
+        XCTAssertEqual(op.errors.count, 1)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: destination.path), ["folder"])
+    }
+
     func testConflictSkipKeepBothReplace() {
         for (decision, check) in [(ConflictDecision.skip, "old"), (.replace, "new")] {
             let t = TempDir()

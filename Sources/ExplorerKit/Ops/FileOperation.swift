@@ -115,7 +115,9 @@ public final class FileOperation: ObservableObject, Identifiable {
     public func runSync() { run() }
 
     public func cancel() {
+        pauseLock.lock()
         cancelled = true
+        pauseLock.unlock()
         resume()
     }
 
@@ -135,8 +137,8 @@ public final class FileOperation: ObservableObject, Identifiable {
 
     private func checkpoint() throws {
         pauseLock.lock()
+        defer { pauseLock.unlock() }
         while paused && !cancelled { pauseLock.wait() }
-        pauseLock.unlock()
         if cancelled { throw OpError.cancelled }
     }
 
@@ -276,7 +278,9 @@ public final class FileOperation: ObservableObject, Identifiable {
     /// Places `src` at `target` resolving conflicts. Returns the final URL or nil if skipped.
     private func place(_ src: URL, at target: URL, move: Bool, remaining: Int) throws -> URL? {
         var target = target
-        if FileNaming.defaultExists(target) {
+        var replacing: stat?
+        var existing = stat()
+        if lstat(target.path, &existing) == 0 {
             let srcIsDir = isDir(src), dstIsDir = isDir(target)
             let decision = try decide(src: src, existing: target, folder: srcIsDir && dstIsDir, remaining: remaining)
             switch decision {
@@ -290,28 +294,33 @@ public final class FileOperation: ObservableObject, Identifiable {
             case .replaceOlder:
                 let sm = modDate(src), dm = modDate(target)
                 if let sm, let dm, dm >= sm { countSkipped(src); return nil }
-                try replaceExisting(target)
+                replacing = existing
             case .replace:
-                try replaceExisting(target)
+                replacing = existing
             case .merge:
                 if srcIsDir && dstIsDir {
-                    try merge(src, into: target, move: move)
-                    return target
+                    return try merge(src, into: target, move: move) ? target : nil
                 }
-                try replaceExisting(target)
+                replacing = existing
             }
         }
         if move {
-            try moveItem(src, to: target)
+            guard try moveItem(src, to: target, replacing: replacing) else { return nil }
         } else {
-            try copyItem(src, to: target)
+            guard try copyItem(src, to: target, replacing: replacing) else { return nil }
             created.append(target)
         }
         return target
     }
 
-    private func merge(_ srcDir: URL, into dstDir: URL, move: Bool) throws {
-        let children = (try? FileManager.default.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: nil)) ?? []
+    private func merge(_ srcDir: URL, into dstDir: URL, move: Bool) throws -> Bool {
+        let children: [URL]
+        do {
+            children = try FileManager.default.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: nil)
+        } catch {
+            if !reportError(error, srcDir) { throw OpError.cancelled }
+            return false
+        }
         for c in children {
             try checkpoint()
             _ = try place(c, at: dstDir.appendingPathComponent(c.lastPathComponent), move: move, remaining: 1)
@@ -319,6 +328,7 @@ public final class FileOperation: ObservableObject, Identifiable {
         if move, ((try? FileManager.default.contentsOfDirectory(atPath: srcDir.path)) ?? ["x"]).isEmpty {
             try? FileManager.default.removeItem(at: srcDir)
         }
+        return true
     }
 
     private func decide(src: URL, existing: URL, folder: Bool, remaining: Int) throws -> ConflictDecision {
@@ -332,7 +342,15 @@ public final class FileOperation: ObservableObject, Identifiable {
         return a.decision
     }
 
-    private func replaceExisting(_ url: URL) throws {
+    private func replaceExisting(_ url: URL, expected: stat) throws {
+        var current = stat()
+        if lstat(url.path, &current) != 0 {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard current.st_dev == expected.st_dev, current.st_ino == expected.st_ino else {
+            throw POSIXError(.EEXIST)
+        }
         let t = try trasher.trash(url)
         trashedReplaced.append(MovePair(from: url, to: t))
     }
@@ -343,28 +361,30 @@ public final class FileOperation: ObservableObject, Identifiable {
         publish { $0.completedItems += n }
     }
 
-    private func moveItem(_ src: URL, to dst: URL) throws {
+    private func moveItem(_ src: URL, to dst: URL, replacing: stat?) throws -> Bool {
         let fm = FileManager.default
         if Self.sameVolume(src, dst.deletingLastPathComponent()) {
             do {
+                if let replacing { try replaceExisting(dst, expected: replacing) }
                 try fm.moveItem(at: src, to: dst)
             } catch {
                 if !reportError(error, src) { throw OpError.cancelled }
-                return
+                return false
             }
             moved.append(MovePair(from: src, to: dst))
             publish { $0.completedItems += 1 }
         } else {
             // Cross-volume: copy then remove source.
-            try copyItem(src, to: dst)
+            guard try copyItem(src, to: dst, replacing: replacing) else { return false }
             do {
                 try fm.removeItem(at: src)
                 moved.append(MovePair(from: src, to: dst))
             } catch {
                 created.append(dst)
-                _ = reportError(error, src)
+                if !reportError(error, src) { throw OpError.cancelled }
             }
         }
+        return true
     }
 
     // MARK: copyfile with progress
@@ -372,10 +392,68 @@ public final class FileOperation: ObservableObject, Identifiable {
     private final class CopyContext {
         weak var op: FileOperation?
         var lastCopied: off_t = 0
+        var error: NSError?
         init(_ op: FileOperation) { self.op = op }
     }
 
-    private func copyItem(_ src: URL, to dst: URL) throws {
+    private static let copyBlockingFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
+
+    private func copyItem(_ src: URL, to dst: URL, replacing: stat? = nil) throws -> Bool {
+        try checkpoint()
+        // Stage on the destination volume. A failed or cancelled copy only owns its staging folder.
+        let stage = dst.deletingLastPathComponent().appendingPathComponent(".explorer-copy-" + UUID().uuidString, isDirectory: true)
+        do {
+            guard mkdir(stage.path, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { discardCopyStage(stage) }
+            let payload = stage.appendingPathComponent("item")
+            try copyContents(src, to: payload)
+            try checkpoint()
+            try publishCopy(payload, to: dst, replacing: replacing)
+            return true
+        } catch OpError.cancelled {
+            throw OpError.cancelled
+        } catch {
+            if !reportError(error, src) { throw OpError.cancelled }
+            return false
+        }
+    }
+
+    private func discardCopyStage(_ stage: URL) {
+        let fm = FileManager.default
+        if (try? fm.removeItem(at: stage)) != nil { return }
+        // A failed publication may have left copies with the source's flags and modes.
+        guard let items = fm.enumerator(at: stage, includingPropertiesForKeys: nil) else { return }
+        for case let item as URL in items {
+            var info = stat()
+            guard lstat(item.path, &info) == 0 else { continue }
+            let removableFlags = info.st_flags & ~Self.copyBlockingFlags
+            if removableFlags != info.st_flags { _ = lchflags(item.path, removableFlags) }
+            if (info.st_mode & S_IFMT) == S_IFDIR { _ = chmod(item.path, 0o700) }
+        }
+        try? fm.removeItem(at: stage)
+    }
+
+    private func publishCopy(_ payload: URL, to dst: URL, replacing: stat?) throws {
+        var info = stat()
+        guard lstat(payload.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let flags = info.st_flags
+        let movableFlags = flags & ~Self.copyBlockingFlags
+        if flags != movableFlags {
+            guard lchflags(payload.path, movableFlags) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        if let replacing { try replaceExisting(dst, expected: replacing) }
+        if renamex_np(payload.path, dst.path, UInt32(RENAME_EXCL)) != 0 {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            guard code == .ENOTSUP else { throw POSIXError(code) }
+            try FileManager.default.moveItem(at: payload, to: dst)
+        }
+        if flags != movableFlags, lchflags(dst.path, flags) != 0 {
+            created.append(dst)
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private func copyContents(_ src: URL, to dst: URL) throws {
         try checkpoint()
         guard let state = copyfile_state_alloc() else { throw OpError.message("copyfile_state_alloc failed") }
         defer { copyfile_state_free(state) }
@@ -386,13 +464,14 @@ public final class FileOperation: ObservableObject, Identifiable {
             guard let ctxRaw else { return COPYFILE_CONTINUE }
             let ctx = Unmanaged<CopyContext>.fromOpaque(ctxRaw).takeUnretainedValue()
             guard let op = ctx.op else { return COPYFILE_QUIT }
-            if op.cancelled { return COPYFILE_QUIT }
-            if op.paused {
-                op.pauseLock.lock()
-                while op.paused && !op.cancelled { op.pauseLock.wait() }
-                op.pauseLock.unlock()
-                if op.cancelled { return COPYFILE_QUIT }
+            if stage == COPYFILE_ERR {
+                let code = errno == 0 ? EIO : errno
+                let source = src.map { String(cString: $0) }
+                ctx.error = NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                                    userInfo: source.map { [NSFilePathErrorKey: $0] })
+                return COPYFILE_QUIT
             }
+            do { try op.checkpoint() } catch { return COPYFILE_QUIT }
             if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS {
                 var copied: off_t = 0
                 copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
@@ -404,8 +483,6 @@ public final class FileOperation: ObservableObject, Identifiable {
                 if let src { let n = (String(cString: src) as NSString).lastPathComponent; DispatchQueue.main.async { op.currentName = n } }
             } else if (what == COPYFILE_RECURSE_FILE || what == COPYFILE_RECURSE_DIR) && stage == COPYFILE_FINISH {
                 DispatchQueue.main.async { op.completedItems += 1 }
-            } else if stage == COPYFILE_ERR {
-                return COPYFILE_SKIP
             }
             return COPYFILE_CONTINUE
         }
@@ -413,13 +490,11 @@ public final class FileOperation: ObservableObject, Identifiable {
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), ctxPtr.toOpaque())
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW | COPYFILE_CLONE | COPYFILE_EXCL)
         let r = copyfile(src.path, dst.path, state, flags)
-        if cancelled {
-            try? FileManager.default.removeItem(at: dst)
-            throw OpError.cancelled
-        }
+        let errorCode = errno
+        try checkpoint()
+        if let error = ctx.error { throw error }
         if r != 0 {
-            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: src.path])
-            if !reportError(err, src) { throw OpError.cancelled }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errorCode), userInfo: [NSFilePathErrorKey: src.path])
         }
         if !isDir(src) { publish { $0.completedItems += 1 } }
         publishProgress(force: true)
@@ -432,7 +507,7 @@ public final class FileOperation: ObservableObject, Identifiable {
             try checkpoint()
             let d = FileNaming.duplicateURL(for: s)
             publish { $0.currentName = s.lastPathComponent }
-            try copyItem(s, to: d)
+            guard try copyItem(s, to: d) else { continue }
             created.append(d)
             results.append(d)
         }
