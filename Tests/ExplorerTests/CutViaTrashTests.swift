@@ -60,6 +60,24 @@ final class CutViaTrashTests: XCTestCase {
         XCTAssertTrue(ops.clipboardURLs.isEmpty)
     }
 
+    func testCutViaTrashDoesNotOverwriteCopyMadeWhileCutIsRunning() throws {
+        let ops = try ops(cutViaTrash: true)
+        let cut = try file("cut.txt")
+        let copied = try file("copied.txt")
+        var notices = 0
+        ops.clipboardReplacedNotice = { _ in notices += 1 }
+
+        settle(ops) {
+            ops.cut([cut], window: nil)
+            ops.copy([copied])
+        }
+
+        XCTAssertEqual(ops.clipboardURLs.map(\.path), [copied.path])
+        XCTAssertEqual(notices, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cut.path))
+        XCTAssertEqual(FileManager.default.fileExists(atPath: copied.path), true)
+    }
+
     func testReplacedClipboardWarnsOnceAndLeavesTheItemInTrash() throws {
         let ops = try ops(cutViaTrash: true)
         var notices = 0

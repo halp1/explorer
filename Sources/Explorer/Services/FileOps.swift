@@ -263,9 +263,14 @@ final class FileOps: ObservableObject {
             internalCut = urls
             return
         }
-        start(.trash, urls, to: nil, window: window, title: "Cut via Trash") { [weak self] op in
+        let changeCount = pasteboard.changeCount
+        start(.trash, urls, to: nil, window: window, title: "Cut via Trash") { [weak self, weak window] op in
             guard let self, op.state == .done, case .trashed(let pairs)? = op.undo else { return }
-            let pb = pasteboard
+            let pb = self.pasteboard
+            guard pb.changeCount == changeCount else {
+                self.clipboardReplacedNotice(window)
+                return
+            }
             pb.clearContents()
             pb.writeObjects(pairs.map(\.to) as [NSURL])
             self.cutViaTrash = (pairs, pb.changeCount)
