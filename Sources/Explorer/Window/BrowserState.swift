@@ -6,8 +6,13 @@ import ExplorerKit
 /// Everything one tab shows: location, history, contents, selection and view options.
 final class BrowserState: ObservableObject {
     typealias DirectoryLister = (URL, Bool, Bool) throws -> [FileItem]
+    typealias SearchUpdate = ([URL], Bool) -> Void
+    struct SearchPipeline {
+        let start: (SearchSpec, Bool, @escaping SearchUpdate) -> Void
+        let loadItems: ([URL], Bool, @escaping @MainActor ([FileItem]) -> Void) -> Void
+    }
 
-    let prefs = Preferences.shared
+    let prefs: Preferences
     static let sessionStart = Date()
 
     @Published private(set) var location: Location
@@ -41,17 +46,31 @@ final class BrowserState: ObservableObject {
     private var spotlight: SpotlightSearch?
     private var fullScan: FullScanSearch?
     private var loadToken = UUID()
+    private var searchBatch = 0
+    private var lastPublishedSearchBatch = 0
     private let listDirectory: DirectoryLister
+    private let searchPipeline: SearchPipeline?
     private var hasStartedLoading = false
     private var suppressOptionSave = false
 
     /// Asks the user for an archive password (shows malware warning first). nil = cancelled.
     var passwordProvider: ((URL) -> String?)?
 
-    init(location: Location, listDirectory: @escaping DirectoryLister = FileItemLoader.list) {
+    convenience init(location: Location, listDirectory: @escaping DirectoryLister = FileItemLoader.list) {
+        self.init(location: location, prefs: .shared, searchPipeline: nil, listDirectory: listDirectory)
+    }
+
+    init(
+        location: Location,
+        prefs: Preferences,
+        searchPipeline: SearchPipeline?,
+        listDirectory: @escaping DirectoryLister = FileItemLoader.list
+    ) {
         self.location = Self.normalized(location)
+        self.prefs = prefs
+        self.searchPipeline = searchPipeline
         self.listDirectory = listDirectory
-        self.options = Preferences.shared.defaultViewOptions
+        self.options = prefs.defaultViewOptions
         applyRememberedOptions()
     }
 
@@ -519,34 +538,48 @@ final class BrowserState: ObservableObject {
     private func startSearch(_ spec: SearchSpec, token: UUID) {
         allItems = []
         searchGathering = true
-        if spec.useSpotlight {
+        let update: SearchUpdate = { [weak self] urls, gathering in
+            self?.searchResults(token, urls, gathering: gathering)
+        }
+        if let searchPipeline {
+            searchPipeline.start(spec, options.showHidden, update)
+        } else if spec.useSpotlight {
             let s = SpotlightSearch()
             spotlight = s
             let pred = spec.rawQuery.flatMap(SpotlightSearch.rawQueryPredicate) ?? SpotlightSearch.namePredicate(spec.text)
-            s.start(predicate: pred, scopes: [spec.scope]) { [weak self] urls, gathering in
-                self?.searchResults(token, urls, gathering: gathering)
-            }
+            s.start(predicate: pred, scopes: [spec.scope], onUpdate: update)
         } else {
             let f = FullScanSearch()
             fullScan = f
             var acc: [URL] = []
-            f.run(text: spec.text, in: spec.scope, includeHidden: options.showHidden, found: { [weak self] batch in
+            f.run(text: spec.text, in: spec.scope, includeHidden: options.showHidden, found: { batch in
                 acc += batch
-                self?.searchResults(token, acc, gathering: true)
-            }, done: { [weak self] in
-                self?.searchResults(token, acc, gathering: false)
+                update(acc, true)
+            }, done: {
+                update(acc, false)
             })
         }
     }
 
     private func searchResults(_ token: UUID, _ urls: [URL], gathering: Bool) {
         guard token == loadToken else { return }
-        searchGathering = gathering
-        let hidden = options.showHidden
+        searchBatch += 1
+        let batch = searchBatch
         let capped = Array(urls.prefix(20000))
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let list = capped.compactMap { FileItemLoader.load($0) }.filter { hidden || !$0.isHidden }
-            DispatchQueue.main.async { self?.finishLoad(token, list) }
+        let loadItems = searchPipeline?.loadItems ?? Self.loadSearchItems
+        loadItems(capped, options.showHidden) { [weak self] list in
+            // In-flight newer batches don't block progress, but a published batch supersedes older ones.
+            guard let self, token == self.loadToken, batch > self.lastPublishedSearchBatch else { return }
+            self.lastPublishedSearchBatch = batch
+            self.searchGathering = gathering
+            self.finishLoad(token, list)
+        }
+    }
+
+    private static func loadSearchItems(_ urls: [URL], includeHidden: Bool, completion: @escaping @MainActor ([FileItem]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = urls.compactMap { FileItemLoader.load($0) }.filter { includeHidden || !$0.isHidden }
+            DispatchQueue.main.async { completion(list) }
         }
     }
 
