@@ -250,10 +250,15 @@ public enum BatchRenamer {
         let todo = results.filter(\.canRename)
         var temps: [(URL, URL, String)] = []  // original, temp, desired name
         var done: [MovePair] = []
+        var moves: [MovePair] = []
+        func move(from: URL, to: URL) throws {
+            try fm.moveItem(at: from, to: to)
+            moves.append(MovePair(from: from, to: to))
+        }
         do {
             for r in todo {
                 let tmp = r.url.deletingLastPathComponent().appendingPathComponent(".explorer-rename-\(UUID().uuidString)")
-                try fm.moveItem(at: r.url, to: tmp)
+                try move(from: r.url, to: tmp)
                 temps.append((r.url, tmp, r.newName))
             }
             for (orig, tmp, name) in temps {
@@ -263,13 +268,12 @@ public enum BatchRenamer {
                 if FileNaming.defaultExists(dest) {
                     dest = FileNaming.uniqueURL(in: dir, name: name, isDirectory: tmp.hasDirectoryPath)
                 }
-                try fm.moveItem(at: tmp, to: dest)
+                try move(from: tmp, to: dest)
                 done.append(MovePair(from: orig, to: dest))
             }
         } catch {
-            // Roll back temps that were not finalized
-            for (orig, tmp, _) in temps where FileNaming.defaultExists(tmp) { try? fm.moveItem(at: tmp, to: orig) }
-            for p in done.reversed() { try? fm.moveItem(at: p.to, to: p.from) }
+            // Unpublish destinations before restoring originals, including swaps.
+            for p in moves.reversed() { try? fm.moveItem(at: p.to, to: p.from) }
             throw error
         }
         return .moved(done)
